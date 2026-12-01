@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from 'sonner';
-import { Plus, Save, X, Trash2, Mail, Shield } from 'lucide-react';
+import { Plus, Save, X, Trash2, Mail, Shield, Eye, EyeOff } from 'lucide-react';
 
 type Profile = {
   id: string;
@@ -26,6 +26,7 @@ export default function OrganizationAdministrators({ org, onUpdate }: { org: Org
   const [admins, setAdmins] = useState<Profile[]>(org.profiles || []);
   const [adding, setAdding] = useState(false);
   const [newAdmin, setNewAdmin] = useState({ email: '', role: 'agency_admin', password: '' });
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
 
@@ -72,6 +73,7 @@ export default function OrganizationAdministrators({ org, onUpdate }: { org: Org
       const data = await response.json();
       setAdmins([...admins, data.profile]);
       setNewAdmin({ email: '', role: 'agency_admin', password: '' });
+      setShowAdminPassword(false);
       setAdding(false);
       toast.success('Administrator added successfully');
       onUpdate?.();
@@ -174,7 +176,15 @@ export default function OrganizationAdministrators({ org, onUpdate }: { org: Org
         <Card className="border-primary/20 bg-primary/5 p-6">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-lg font-semibold">Add New Administrator</h3>
-            <Button variant="ghost" size="sm" onClick={() => setAdding(false)} disabled={saving}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setShowAdminPassword(false);
+                setAdding(false);
+              }}
+              disabled={saving}
+            >
               <X className="w-4 h-4" />
             </Button>
           </div>
@@ -209,18 +219,37 @@ export default function OrganizationAdministrators({ org, onUpdate }: { org: Org
 
             <div className="space-y-2">
               <Label htmlFor="admin-password">Temporary password</Label>
-              <Input
-                id="admin-password"
-                type="password"
-                autoComplete="new-password"
-                placeholder="At least 8 characters"
-                value={newAdmin.password}
-                onChange={e => setNewAdmin(prev => ({ ...prev, password: e.target.value }))}
-              />
+              <div className="relative">
+                <Input
+                  id="admin-password"
+                  type={showAdminPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  placeholder="At least 8 characters"
+                  value={newAdmin.password}
+                  onChange={e => setNewAdmin(prev => ({ ...prev, password: e.target.value }))}
+                  className="pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAdminPassword((visible) => !visible)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  aria-label={showAdminPassword ? 'Hide temporary password' : 'Show temporary password'}
+                  aria-pressed={showAdminPassword}
+                >
+                  {showAdminPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-4">
-              <Button variant="outline" onClick={() => setAdding(false)} disabled={saving}>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setShowAdminPassword(false);
+                  setAdding(false);
+                }}
+                disabled={saving}
+              >
                 Cancel
               </Button>
               <Button onClick={handleAddAdmin} disabled={saving}>

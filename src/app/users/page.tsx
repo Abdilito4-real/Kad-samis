@@ -10,7 +10,7 @@ import { Label } from "@/components/ui/label";
 import { ResponsiveGrid } from "@/components/layout/ResponsiveGrid";
 import { MetricCard } from "@/components/layout/MetricCard";
 import { ResponsiveList } from "@/components/layout/ResponsiveList";
-import { AlertCircle, Loader2, Users2, ShieldCheck, UserPlus, Wrench, Plus, X, ChevronRight, Pencil, Check, Trash2 } from "lucide-react";
+import { AlertCircle, Loader2, Users2, ShieldCheck, UserPlus, Wrench, Plus, X, ChevronRight, Pencil, Check, Trash2, Eye, EyeOff } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
 import { displayIdentity } from "@/lib/displayIdentity";
@@ -319,10 +319,12 @@ export default function UsersPage() {
   const [operatorUsername, setOperatorUsername] = useState("");
   const [operatorEmail, setOperatorEmail] = useState("");
   const [operatorPassword, setOperatorPassword] = useState("");
+  const [showOperatorPassword, setShowOperatorPassword] = useState(false);
   const [savingOperator, setSavingOperator] = useState(false);
   const [addingStaff, setAddingStaff] = useState(false);
   const [staffEmail, setStaffEmail] = useState("");
   const [staffPassword, setStaffPassword] = useState("");
+  const [showStaffPassword, setShowStaffPassword] = useState(false);
   const [staffRole, setStaffRole] = useState<(typeof ORGANIZATION_STAFF_ROLES)[number][0]>("mechanical_request_handler");
   const [savingStaff, setSavingStaff] = useState(false);
 
@@ -407,6 +409,7 @@ export default function UsersPage() {
       setOperatorUsername("");
       setOperatorEmail("");
       setOperatorPassword("");
+      setShowOperatorPassword(false);
       setAddingOperator(false);
       toast.success("Operational Manager added", {
         description: "Share the temporary password with them securely. They can change it after signing in.",
@@ -446,6 +449,7 @@ export default function UsersPage() {
       setUsers((prev) => [data.profile, ...prev]);
       setStaffEmail("");
       setStaffPassword("");
+      setShowStaffPassword(false);
       setStaffRole("mechanical_request_handler");
       setAddingStaff(false);
       toast.success("User created", {
@@ -538,14 +542,26 @@ export default function UsersPage() {
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="staff-password">Temporary password</Label>
-                  <Input
-                    id="staff-password"
-                    type="password"
-                    value={staffPassword}
-                    onChange={(event) => setStaffPassword(event.target.value)}
-                    placeholder="At least 8 characters"
-                    autoComplete="new-password"
-                  />
+                  <div className="relative">
+                    <Input
+                      id="staff-password"
+                      type={showStaffPassword ? "text" : "password"}
+                      value={staffPassword}
+                      onChange={(event) => setStaffPassword(event.target.value)}
+                      placeholder="At least 8 characters"
+                      autoComplete="new-password"
+                      className="pr-10"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowStaffPassword((visible) => !visible)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      aria-label={showStaffPassword ? "Hide temporary password" : "Show temporary password"}
+                      aria-pressed={showStaffPassword}
+                    >
+                      {showStaffPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
               <div className="mt-3 flex justify-end">
@@ -599,19 +615,32 @@ export default function UsersPage() {
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="operator-password">Temporary password</Label>
-                  <Input
-                    id="operator-password"
-                    type="text"
-                    placeholder="At least 8 characters"
-                    value={operatorPassword}
-                    onChange={(e) => setOperatorPassword(e.target.value)}
-                  />
+                  <div className="relative">
+                    <Input
+                      id="operator-password"
+                      type={showOperatorPassword ? "text" : "password"}
+                      placeholder="At least 8 characters"
+                      value={operatorPassword}
+                      onChange={(e) => setOperatorPassword(e.target.value)}
+                      autoComplete="new-password"
+                      className="pr-10"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOperatorPassword((visible) => !visible)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      aria-label={showOperatorPassword ? "Hide temporary password" : "Show temporary password"}
+                      aria-pressed={showOperatorPassword}
+                    >
+                      {showOperatorPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
               <div className="mt-3 flex justify-end gap-2">
                 <Button
                   variant="outline"
-                  onClick={() => { setAddingOperator(false); setOperatorUsername(""); setOperatorEmail(""); setOperatorPassword(""); }}
+                  onClick={() => { setAddingOperator(false); setOperatorUsername(""); setOperatorEmail(""); setOperatorPassword(""); setShowOperatorPassword(false); }}
                   disabled={savingOperator}
                 >
                   <X className="h-4 w-4" />
