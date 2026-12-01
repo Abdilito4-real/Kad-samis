@@ -41,7 +41,7 @@ export function useUnreadNotifications() {
     let cancelled = false;
 
     const fetchUnread = async () => {
-      if (fetchingRef.current) return;
+      if (fetchingRef.current || document.visibilityState === "hidden") return;
       fetchingRef.current = true;
       try {
         const { data: { session } } = await supabase.auth.getSession();
@@ -102,10 +102,15 @@ export function useUnreadNotifications() {
 
     // Safety net in case the realtime channel silently drops (network blips, tab sleep).
     const interval = window.setInterval(fetchUnread, 60000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") void fetchUnread();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       cancelled = true;
       window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       supabase.removeChannel(channel);
     };
   }, [authLoading, user]);

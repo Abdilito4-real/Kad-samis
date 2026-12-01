@@ -74,6 +74,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [initializationError, setInitializationError] = useState<string | null>(null);
   const attemptRef = useRef(0);
   const userRef = useRef<User | null>(null);
+  const profileLoadUserIdRef = useRef<string | null>(null);
   const supabase = useMemo(() => createClient(), []);
 
   const updateUser = useCallback((nextUser: User | null) => {
@@ -124,6 +125,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     let initialized = false;
+    let profileLoadUserId: string | null = null;
     try {
       const { data, error } = await withTimeout(
         supabase.auth.getSession(),
@@ -135,11 +137,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       const authUser = data.session?.user;
       if (!authUser) {
+        profileLoadUserIdRef.current = null;
         updateUser(null);
         setInitializationStage("idle");
         return;
       }
 
+      profileLoadUserId = authUser.id;
+      profileLoadUserIdRef.current = authUser.id;
       setInitializationStage("profile");
       const { data: profile, error: profileError } = await withTimeout(
         supabase.from("profiles").select("*").eq("id", authUser.id).maybeSingle(),
@@ -159,6 +164,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       updateUser(null);
       setInitializationError(getInitializationError(error));
     } finally {
+      if (
+        attempt === attemptRef.current &&
+        profileLoadUserIdRef.current === profileLoadUserId
+      ) {
+        profileLoadUserIdRef.current = null;
+      }
       if (attempt === attemptRef.current) {
         setLoading(false);
         if (!initialized) setInitializationStage("idle");
@@ -170,10 +181,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void retryInitialization();
     if (!supabase) return;
 
-    const { data: listener } = supabase.auth.onAuthStateChange(async (event, session) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === "INITIAL_SESSION") return;
       if (!session?.user) {
         attemptRef.current += 1;
+        profileLoadUserIdRef.current = null;
         updateUser(null);
         setInitializationError(null);
         setInitializationStage("idle");
@@ -181,35 +193,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (event !== "SIGNED_IN" && userRef.current?.id === session.user.id) return;
+      if (
+        userRef.current?.id === session.user.id ||
+        profileLoadUserIdRef.current === session.user.id
+      ) {
+        return;
+      }
 
       const attempt = ++attemptRef.current;
+      profileLoadUserIdRef.current = session.user.id;
       setLoading(true);
       setInitializationError(null);
       setInitializationStage("profile");
-      try {
-        const { data: profile, error } = await withTimeout(
-          supabase.from("profiles").select("*").eq("id", session.user.id).maybeSingle(),
-          15000,
-          "Loading your ministry profile timed out. Check your connection and try again."
-        );
+      window.setTimeout(() => {
         if (attempt !== attemptRef.current) return;
-        if (error) throw error;
-        if (!profile) throw new Error("Your ministry profile could not be found.");
-        setInitializationStage("workspace");
-        updateUser(mapProfileToUser(profile as ProfileRow, session.user.id, session.user.email));
-      } catch (error) {
-        if (attempt !== attemptRef.current) return;
-        console.error("Account profile initialization failed:", error);
-        updateUser(null);
-        setInitializationError(getInitializationError(error));
-      } finally {
-        if (attempt === attemptRef.current) setLoading(false);
-      }
+        void (async () => {
+          try {
+            const { data: profile, error } = await withTimeout(
+              supabase.from("profiles").select("*").eq("id", session.user.id).maybeSingle(),
+              15000,
+              "Loading your ministry profile timed out. Check your connection and try again."
+            );
+            if (attempt !== attemptRef.current) return;
+            if (error) throw error;
+            if (!profile) throw new Error("Your ministry profile could not be found.");
+            setInitializationStage("workspace");
+            updateUser(mapProfileToUser(profile as ProfileRow, session.user.id, session.user.email));
+          } catch (error) {
+            if (attempt !== attemptRef.current) return;
+            console.error("Account profile initialization failed:", error);
+            updateUser(null);
+            setInitializationError(getInitializationError(error));
+          } finally {
+            if (profileLoadUserIdRef.current === session.user.id) {
+              profileLoadUserIdRef.current = null;
+            }
+            if (attempt === attemptRef.current) setLoading(false);
+          }
+        })();
+      }, 0);
     });
 
     return () => {
       attemptRef.current += 1;
+      profileLoadUserIdRef.current = null;
       listener?.subscription.unsubscribe();
     };
   }, [retryInitialization, supabase, updateUser]);

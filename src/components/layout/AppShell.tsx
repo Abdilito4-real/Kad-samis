@@ -120,7 +120,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
             unreadNotificationCount={unreadNotificationCount}
           />
-          <main className="flex-1 overflow-auto bg-[radial-gradient(circle_at_top_left,_rgba(59,130,246,0.12),_transparent_28%),linear-gradient(180deg,_rgba(248,250,252,0.96),_rgba(241,245,249,0.96))] p-4 sm:p-6 lg:p-8 dark:bg-background dark:bg-none">
+          <main data-app-scroll-container className="flex-1 overflow-auto bg-[radial-gradient(circle_at_top_left,_rgba(59,130,246,0.12),_transparent_28%),linear-gradient(180deg,_rgba(248,250,252,0.96),_rgba(241,245,249,0.96))] p-4 sm:p-6 lg:p-8 dark:bg-background dark:bg-none">
             {children}
             <div className="h-20 lg:hidden" aria-hidden />
           </main>

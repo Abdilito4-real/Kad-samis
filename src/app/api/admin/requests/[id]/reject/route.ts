@@ -38,6 +38,9 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     if (fetchError || !request) {
       return NextResponse.json({ error: 'Request not found' }, { status: 404 });
     }
+    if (request.lifecycle_stage) {
+      return NextResponse.json({ error: 'Use the request workflow actions for this request' }, { status: 409 });
+    }
 
     // Was a truthy/trim check — replaced with isValidUuid for the same
     // reason as the approve route: a non-empty but malformed value would

@@ -4,6 +4,7 @@ import { ThemeProvider } from "@/components/theme-provider";
 import { AuthProvider } from "@/components/auth-provider";
 import { AppToaster } from "@/components/app-toaster";
 import { AppSplash } from "@/components/app-splash";
+import { AppStatePersistence } from "@/components/app-state-persistence";
 import "./globals.css";
 
 // Self-hosted at build time instead of the old `@import url(fonts.googleapis.com/...)`
@@ -55,6 +56,7 @@ export default function RootLayout({
         <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
           <AuthProvider>
             <AppSplash />
+            <AppStatePersistence />
             {children}
             <AppToaster />
           </AuthProvider>

@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { motion } from "framer-motion";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -123,6 +123,7 @@ export default function DashboardPage() {
   const [loadingSuperAdminData, setLoadingSuperAdminData] = useState(false);
   const [superAdminDashboardError, setSuperAdminDashboardError] = useState<string | null>(null);
   const [superAdminRequests, setSuperAdminRequests] = useState<any[]>([]);
+  const pendingRequestsFetchRef = useRef(false);
 
   useEffect(() => {
     if (!authLoading && user && !canViewDashboard) {
@@ -137,8 +138,12 @@ export default function DashboardPage() {
     }
 
     let isMounted = true;
+    let pollTimer: number | undefined;
+    let reconnectPending = false;
 
     const loadPendingRequests = async () => {
+      if (!isMounted || pendingRequestsFetchRef.current || document.visibilityState === "hidden") return;
+      pendingRequestsFetchRef.current = true;
       try {
         const supabase = createClient();
         const { data: { session } } = supabase
@@ -159,15 +164,50 @@ export default function DashboardPage() {
         }
       } catch (error) {
         console.error("Pending request ticker load error", error);
+      } finally {
+        pendingRequestsFetchRef.current = false;
       }
     };
 
-    loadPendingRequests();
-    const intervalId = window.setInterval(loadPendingRequests, 30_000);
+    const schedulePoll = () => {
+      if (!isMounted || document.visibilityState === "hidden") return;
+      pollTimer = window.setTimeout(async () => {
+        await loadPendingRequests();
+        if (isMounted) schedulePoll();
+      }, 30_000);
+    };
+    const handleVisibilityChange = () => {
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+        pollTimer = undefined;
+      }
+
+      if (document.visibilityState === "visible") {
+        if (reconnectPending) {
+          reconnectPending = false;
+          void loadPendingRequests();
+        }
+        void loadPendingRequests();
+        schedulePoll();
+      }
+    };
+    const handleOnline = () => {
+      if (document.visibilityState === "hidden") {
+        reconnectPending = true;
+        return;
+      }
+      void loadPendingRequests();
+    };
+
+    schedulePoll();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("online", handleOnline);
 
     return () => {
       isMounted = false;
-      window.clearInterval(intervalId);
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("online", handleOnline);
     };
   }, [canViewDashboard, isSuperAdmin, user, orgId]);
 
@@ -181,11 +221,15 @@ export default function DashboardPage() {
     }
 
     let cancelled = false;
+    let requestInFlight = false;
+    let hasLoadedSummary = false;
     const queryString = orgId ? `?orgId=${encodeURIComponent(orgId)}` : "";
     setLoadingSummary(true);
     setSummaryError(null);
 
     const loadSummary = async () => {
+      if (cancelled || requestInFlight) return;
+      requestInFlight = true;
       try {
         const supabase = createClient();
         const { data: { session } } = supabase
@@ -207,24 +251,28 @@ export default function DashboardPage() {
 
         if (!response.ok || data?.error) {
           setSummaryError(data?.error || "Unable to load dashboard summary");
-          setSummary(null);
+          if (!hasLoadedSummary) setSummary(null);
         } else {
           setSummary(data.summary);
+          hasLoadedSummary = true;
         }
       } catch (error) {
         if (cancelled) return;
         console.error("Dashboard summary load error", error);
         setSummaryError("Unable to load dashboard summary");
-        setSummary(null);
+        if (!hasLoadedSummary) setSummary(null);
       } finally {
+        requestInFlight = false;
         if (!cancelled) setLoadingSummary(false);
       }
     };
 
-    loadSummary();
+    void loadSummary();
+    window.addEventListener("online", loadSummary);
 
     return () => {
       cancelled = true;
+      window.removeEventListener("online", loadSummary);
     };
   }, [orgId, authLoading, canViewDashboard, user]);
 
@@ -236,10 +284,14 @@ export default function DashboardPage() {
     }
 
     let isMounted = true;
+    let requestInFlight = false;
+    let hasLoadedDashboard = false;
 
     const loadSuperAdminDashboard = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
       try {
-        setLoadingSuperAdminData(true);
+        if (!hasLoadedDashboard) setLoadingSuperAdminData(true);
         setSuperAdminDashboardError(null);
 
         const supabase = createClient();
@@ -272,6 +324,7 @@ export default function DashboardPage() {
 
         if (isMounted) {
           setSuperAdminDashboard(payload.dashboard);
+          hasLoadedDashboard = true;
         }
       } catch (error) {
         console.error("Super admin dashboard load error", error);
@@ -279,16 +332,19 @@ export default function DashboardPage() {
           setSuperAdminDashboardError(error instanceof Error ? error.message : "Unable to load dashboard data");
         }
       } finally {
+        requestInFlight = false;
         if (isMounted) {
           setLoadingSuperAdminData(false);
         }
       }
     };
 
-    loadSuperAdminDashboard();
+    void loadSuperAdminDashboard();
+    window.addEventListener("online", loadSuperAdminDashboard);
 
     return () => {
       isMounted = false;
+      window.removeEventListener("online", loadSuperAdminDashboard);
     };
   }, [canViewDashboard, isSuperAdmin, user]);
 

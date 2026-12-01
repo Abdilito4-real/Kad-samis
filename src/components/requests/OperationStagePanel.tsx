@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Wrench, UserCog, CheckCircle2 } from "lucide-react";
 import { StageProgressBar } from "@/components/requests/StageProgressBar";
+import { useSessionDraft, useUnsavedChanges } from "@/hooks/useSessionDraft";
 
 const OPERATIONS_ELIGIBLE_TYPE = "maintenance_approval";
 
@@ -63,14 +64,16 @@ interface OperatorOption {
 
 export function OperationStagePanel({ request, viewerRole, viewerId, onUpdate }: OperationStagePanelProps) {
   const [operators, setOperators] = useState<OperatorOption[]>([]);
-  const [selectedOperatorId, setSelectedOperatorId] = useState("");
-  const [assignNote, setAssignNote] = useState("");
+  const draftKey = `kadsamis:request-operations:${viewerId ?? "guest"}:${request.id}`;
+  const [selectedOperatorId, setSelectedOperatorId] = useSessionDraft(`${draftKey}:operator`, "");
+  const [assignNote, setAssignNote] = useSessionDraft(`${draftKey}:assignment-note`, "");
   const [assigning, setAssigning] = useState(false);
-  const [showAssignForm, setShowAssignForm] = useState(false);
+  const [showAssignForm, setShowAssignForm] = useSessionDraft(`${draftKey}:show-assignment`, false);
 
-  const [selectedStage, setSelectedStage] = useState<Stage | "">("");
-  const [stageNote, setStageNote] = useState("");
+  const [selectedStage, setSelectedStage] = useSessionDraft<Stage | "">(`${draftKey}:stage`, "");
+  const [stageNote, setStageNote] = useSessionDraft(`${draftKey}:stage-note`, "");
   const [updatingStage, setUpdatingStage] = useState(false);
+  useUnsavedChanges(Boolean(selectedOperatorId || assignNote.trim() || selectedStage || stageNote.trim()));
 
   const isSuperAdmin = viewerRole === "super_admin";
   const isAssignedOperator = viewerRole === "operational_manager" && request.assigned_operator?.id === viewerId;

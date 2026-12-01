@@ -49,7 +49,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 
     const { data: request, error: requestError } = await supabase
       .from('requests')
-      .select('id, title, organization_id, created_by, workflow_owner_id, status, workflow_stage')
+      .select('id, title, organization_id, created_by, workflow_owner_id, status, workflow_stage, lifecycle_stage')
       .eq('id', id)
       .maybeSingle();
     if (requestError) {
@@ -57,6 +57,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     }
     if (!request) {
       return NextResponse.json({ error: 'Request not found' }, { status: 404 });
+    }
+    if (request.lifecycle_stage) {
+      return NextResponse.json({ error: 'Use the request workflow actions for this request' }, { status: 409 });
     }
     if (request.organization_id !== ctx.profile.organization_id) {
       return NextResponse.json({ error: 'You can only remind handlers about your organization’s requests' }, { status: 403 });

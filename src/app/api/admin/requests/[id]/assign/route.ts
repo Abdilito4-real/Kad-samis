@@ -50,12 +50,15 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     // Get request details
     const { data: request, error: fetchError } = await supabase
       .from('requests')
-      .select('id, title, organization_id, created_by, status, type, current_stage')
+      .select('id, title, organization_id, created_by, status, type, current_stage, lifecycle_stage')
       .eq('id', requestId)
       .single();
 
     if (fetchError || !request) {
       return NextResponse.json({ error: 'Request not found' }, { status: 404 });
+    }
+    if (request.lifecycle_stage) {
+      return NextResponse.json({ error: 'Use the request workflow actions for this request' }, { status: 409 });
     }
 
     if (request.type !== OPERATIONS_ELIGIBLE_TYPE) {

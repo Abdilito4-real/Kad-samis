@@ -1,14 +1,16 @@
 import { NextResponse } from 'next/server';
+import { randomUUID } from 'node:crypto';
 import { createServerSideClient } from '@/lib/supabase/server';
-import { getProfile, getSupabaseFromRequest, writeAudit, writeNotifications, getServiceRoleClient } from '@/lib/supabase/serverHelpers';
+import { getProfile, getSupabaseFromRequest, writeAudit, writeNotifications } from '@/lib/supabase/serverHelpers';
+import { removeRequestEvidence, uploadRequestEvidence, type RequestEvidence } from '@/lib/requests/evidence';
+import { getRequestWorkflowServiceClient } from '@/lib/requests/workflowServiceClient';
 
 export async function POST(req: Request) {
+  let supabase;
+  let serviceClient: ReturnType<typeof getRequestWorkflowServiceClient> | null = null;
+  let uploaded: RequestEvidence[] = [];
   try {
-    const body = await req.json();
-    const { title, description, requestType, priority, relatedAssetId } = body;
-
-    // Try to get authenticated client from bearer token first, then fall back to cookies
-    let supabase = getSupabaseFromRequest(req);
+    supabase = getSupabaseFromRequest(req);
     if (!supabase) {
       supabase = await createServerSideClient();
     }
@@ -19,126 +21,111 @@ export async function POST(req: Request) {
 
     const ctx = await getProfile(supabase, req);
 
-    if (!ctx?.profile || !ctx.profile.organization_id) {
-      console.warn('POST /api/admin/requests - Profile not found or missing organization_id');
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
-    }
-    if (ctx.profile.role === 'custodian') {
-      return NextResponse.json({ error: 'Custodians can upload assets but cannot submit requests' }, { status: 403 });
+    if (ctx?.profile?.role !== 'agency_admin' || !ctx.profile.organization_id || !ctx.user?.id) {
+      return NextResponse.json({ error: 'Only Agency Administrators can register requests' }, { status: 403 });
     }
 
-    // Validate inputs
-    if (!title?.trim() || !description?.trim() || !requestType) {
-      return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
+    if (!req.headers.get('content-type')?.includes('multipart/form-data')) {
+      return NextResponse.json({ error: 'Submit requests using the Agency Administrator request form' }, { status: 400 });
     }
 
-    const validTypes = ['asset_approval', 'transfer_approval', 'maintenance_approval', 'budget_request', 'general'];
-    if (!validTypes.includes(requestType)) {
-      return NextResponse.json({ error: 'Invalid request type' }, { status: 400 });
-    }
-
+    const formData = await req.formData();
+    const title = String(formData.get('title') ?? '').trim();
+    const description = String(formData.get('description') ?? '').trim();
+    const requestingAgency = String(formData.get('requestingAgency') ?? '').trim();
+    const category = String(formData.get('category') ?? '').trim();
+    const priority = String(formData.get('priority') ?? 'medium').trim();
+    const validTypes = ['maintenance_approval'];
     const validPriorities = ['low', 'medium', 'high', 'urgent'];
-    if (priority && !validPriorities.includes(priority)) {
-      return NextResponse.json({ error: 'Invalid priority' }, { status: 400 });
+
+    if (!title || title.length > 200 || !description || !requestingAgency || requestingAgency.length > 200) {
+      return NextResponse.json({ error: 'Requesting agency, title and description are required' }, { status: 400 });
+    }
+    if (!validTypes.includes(category)) {
+      return NextResponse.json({ error: 'Select a valid request category' }, { status: 400 });
+    }
+    if (!validPriorities.includes(priority)) {
+      return NextResponse.json({ error: 'Select a valid priority' }, { status: 400 });
     }
 
     if (!(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY)) {
-      return NextResponse.json({ error: 'Request routing requires SUPABASE_SERVICE_ROLE_KEY' }, { status: 503 });
+      return NextResponse.json({ error: 'Request registration requires SUPABASE_SERVICE_ROLE_KEY' }, { status: 503 });
     }
 
-    const serviceClient = getServiceRoleClient(supabase);
-    const handlerRoles = ['mechanical_request_handler', 'electrical_mechanical_handler'];
-    const isRequestHandler = handlerRoles.includes(ctx.profile.role);
-    const recipientRoles = isRequestHandler ? ['assistant_director_operations'] : handlerRoles;
-    const { data: reviewers, error: reviewersError } = await serviceClient
+    const requestWorkflowClient = getRequestWorkflowServiceClient(supabase);
+    serviceClient = requestWorkflowClient;
+    const { data: reviewers, error: reviewersError } = await requestWorkflowClient
       .from('profiles')
       .select('id')
       .eq('organization_id', ctx.profile.organization_id)
-      .in('role', recipientRoles);
+      .eq('role', 'director_operations');
     if (reviewersError) {
       console.error('Initial request reviewer lookup failed', reviewersError);
-      return NextResponse.json({
-        error: isRequestHandler
-          ? 'Unable to find Assistant Director Operations'
-          : 'Unable to find the Requests Operator team',
-      }, { status: 500 });
+      return NextResponse.json({ error: 'Unable to find Director of Operations' }, { status: 500 });
     }
     if (!reviewers?.length) {
-      return NextResponse.json({
-        error: isRequestHandler
-          ? 'No Assistant Director Operations user is assigned to this organization'
-          : 'Ask your Organization Admin to assign a Requests Operator before submitting requests',
-      }, { status: 409 });
+      return NextResponse.json({ error: 'No Director of Operations is assigned to this organization' }, { status: 409 });
     }
 
-    // Create request using 'type' column name
-    const { data, error } = await supabase
-      .from('requests')
-      .insert({
-        title: title.trim(),
-        description: description.trim(),
-        type: requestType,
-        priority: priority || 'medium',
-        related_asset_id: relatedAssetId || null,
-        organization_id: ctx.profile.organization_id,
-        created_by: ctx.user?.id,
-        workflow_owner_id: isRequestHandler ? ctx.user.id : null,
-        status: isRequestHandler ? 'escalated' : 'pending',
-        workflow_stage: isRequestHandler ? 'assistant_director_operations' : 'mechanical',
-      })
-      .select()
-      .single();
+    const files = formData.getAll('attachments').filter((file): file is File => file instanceof File && file.size > 0);
+    const requestId = randomUUID();
+    uploaded = await uploadRequestEvidence(serviceClient, requestId, files);
+    const { data: request, error: creationError } = await requestWorkflowClient.rpc('create_agency_workflow_request', {
+      p_request_id: requestId,
+      p_actor_id: ctx.user.id,
+      p_requesting_agency: requestingAgency,
+      p_title: title,
+      p_description: description,
+      p_category: category,
+      p_priority: priority,
+      p_attachments: uploaded.map(({ path, name, type, size }) => ({ path, name, type, size })),
+    });
 
-    if (error) {
-      console.error('Request creation insert error:', error);
-      return NextResponse.json({ error: (error as any)?.message || 'Failed to create request' }, { status: 500 });
+    if (creationError || !request) {
+      await removeRequestEvidence(serviceClient, uploaded);
+      console.error('Agency request registration failed', creationError);
+      return NextResponse.json({ error: creationError?.message || 'Unable to register request' }, { status: 500 });
     }
 
     let notificationsSent = true;
     try {
       notificationsSent = await writeNotifications(
-        supabase,
-        [
-          ...reviewers.map((reviewer: { id: string }) => ({
+        serviceClient,
+        reviewers.map((reviewer: { id: string }) => ({
             user_id: reviewer.id,
-            type: isRequestHandler ? 'request_handoff' : 'request',
-            title: isRequestHandler ? 'New request from Requests Operator' : 'New request received',
-            message: isRequestHandler
-              ? `The request "${data.title}" was sent to you for Assistant Director Operations review.`
-              : `A new request, "${data.title}", is ready for Requests Operator review.`,
-            related_request_id: data.id,
-          })),
-          ...(isRequestHandler ? [{
-            user_id: ctx.user.id,
-            type: 'request_handoff',
-            title: 'Request sent',
-            message: `"${data.title}" was sent to Assistant Director Operations for review.`,
-            related_request_id: data.id,
-          }] : []),
-        ]
+            type: 'request',
+            title: 'New request for review',
+            message: `The request "${title}" was registered by the Agency Administrator and is awaiting Director of Operations review.`,
+            related_request_id: requestId,
+          }))
       );
     } catch (notificationError) {
       notificationsSent = false;
       console.warn('Request notification creation failed', notificationError);
     }
 
-    // Central audit for request creation
     try {
-      await writeAudit(supabase, req, {
-        action: 'insert',
+      await writeAudit(serviceClient, req, {
+        action: 'agency_request_registered',
         table_name: 'requests',
-        record_id: data.id,
+        record_id: requestId,
         old_values: {},
-        new_values: data,
-        user_id: ctx.user?.id ?? null,
+        new_values: request,
+        user_id: ctx.user.id,
       });
     } catch (err) {
       console.warn('Failed to write audit for request creation:', err);
     }
 
-    return NextResponse.json({ request: data, notificationsSent }, { status: 201 });
+    return NextResponse.json({
+      request: { ...request, organizations: { name: requestingAgency } },
+      notificationsSent,
+    }, { status: 201 });
   } catch (err) {
     console.error('Request creation error', err);
+    if (serviceClient && uploaded.length) {
+      await removeRequestEvidence(serviceClient, uploaded);
+    }
     return NextResponse.json({ error: 'Unable to create request' }, { status: 500 });
   }
 }
@@ -177,7 +164,7 @@ export async function GET(req: Request) {
 
     let query = supabase
       .from('requests')
-      .select('*, organizations(name)')
+      .select('*, organizations(name), workflow_owner:profiles!requests_workflow_owner_id_fkey(id,email,username), assigned_operator:profiles!requests_assigned_operator_id_fkey(id,email,username)')
       .order('created_at', { ascending: false });
 
     // Super admin sees all requests
@@ -195,19 +182,17 @@ export async function GET(req: Request) {
     }
 
     if (['mechanical_request_handler', 'electrical_mechanical_handler'].includes(ctx.profile.role)) {
-      query = query.in('workflow_stage', [
-        'mechanical',
-        'electrical_mechanical',
-        'assistant_director_operations',
-        'director_operations',
-        'agency_admin',
-      ]);
+      query = query.or(
+        'lifecycle_stage.not.is.null,workflow_stage.in.(mechanical,electrical_mechanical,assistant_director_operations,director_operations,agency_admin)'
+      );
     } else if (ctx.profile.role === 'assistant_director_operations') {
-      query = query.in('workflow_stage', ['assistant_director_operations', 'director_operations', 'agency_admin']);
+      query = query.or(
+        'lifecycle_stage.not.is.null,workflow_stage.in.(assistant_director_operations,director_operations,agency_admin)'
+      );
     } else if (ctx.profile.role === 'director_operations') {
-      query = query.in('workflow_stage', ['director_operations', 'agency_admin']);
+      query = query.or('lifecycle_stage.not.is.null,workflow_stage.in.(director_operations,agency_admin)');
     } else if (queue === 'agency_admin') {
-      query = query.eq('workflow_stage', 'agency_admin');
+      query = query.or('lifecycle_stage.not.is.null,workflow_stage.eq.agency_admin');
     }
 
     // Apply filters
@@ -222,22 +207,97 @@ export async function GET(req: Request) {
 
     if (error) {
       console.error('Request list query error:', error);
-      // If it's a query error, still return empty array instead of 500
-      return NextResponse.json({ requests: [] });
+      return NextResponse.json({ error: 'Unable to load requests' }, { status: 500 });
     }
 
-    const requests = data ?? [];
+    let requests = data ?? [];
+    if (requests.some((request) => request.lifecycle_stage)) {
+      if (!(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY)) {
+        return NextResponse.json({ error: 'Request workflow visibility requires SUPABASE_SERVICE_ROLE_KEY' }, { status: 503 });
+      }
+
+      const serviceClient = getRequestWorkflowServiceClient(supabase);
+      const requestIds = requests
+        .filter((request) => request.lifecycle_stage)
+        .map((request) => request.id);
+      const [assignmentsResult, eventsResult] = await Promise.all([
+        serviceClient
+          .from('request_handler_assignments')
+          .select('request_id,handler_id')
+          .in('request_id', requestIds)
+          .eq('is_active', true),
+        serviceClient
+          .from('request_workflow_events')
+          .select('request_id, action, created_at')
+          .in('request_id', requestIds)
+          .order('created_at', { ascending: false }),
+      ]);
+      if (assignmentsResult.error || eventsResult.error) {
+        console.error('Request workflow summary lookup failed', assignmentsResult.error || eventsResult.error);
+        return NextResponse.json({ error: 'Unable to load request workflow summaries' }, { status: 500 });
+      }
+
+      const handlerIds = Array.from(new Set((assignmentsResult.data ?? []).map((assignment) => assignment.handler_id)));
+      const profilesResult = handlerIds.length
+        ? await serviceClient.from('profiles').select('id,email,username').in('id', handlerIds)
+        : { data: [], error: null };
+      if (profilesResult.error) {
+        console.error('Request handler summary lookup failed', profilesResult.error);
+        return NextResponse.json({ error: 'Unable to load request handlers' }, { status: 500 });
+      }
+
+      const profilesById = new Map((profilesResult.data ?? []).map((profile) => [profile.id, profile]));
+      const handlersByRequest = new Map<string, { id: string; email: string | null; username: string | null }[]>();
+      for (const assignment of assignmentsResult.data ?? []) {
+        const handler = profilesById.get(assignment.handler_id);
+        if (!handler) continue;
+        const handlers = handlersByRequest.get(assignment.request_id) ?? [];
+        handlers.push(handler);
+        handlersByRequest.set(assignment.request_id, handlers);
+      }
+      const latestActionByRequest = new Map<string, string>();
+      for (const event of eventsResult.data ?? []) {
+        if (!latestActionByRequest.has(event.request_id)) {
+          latestActionByRequest.set(event.request_id, event.action);
+        }
+      }
+      requests = requests.map((request) => request.lifecycle_stage
+        ? {
+            ...request,
+            active_handlers: handlersByRequest.get(request.id) ?? [],
+            last_workflow_action: latestActionByRequest.get(request.id) ?? null,
+          }
+        : request
+      );
+    }
+
+    const workflowReaderRoles = [
+      'super_admin',
+      'agency_admin',
+      'assistant_director_operations',
+      'director_operations',
+      'mechanical_request_handler',
+      'electrical_mechanical_handler',
+    ];
+    if (!workflowReaderRoles.includes(ctx.profile.role)) {
+      requests = requests.filter((request) => !request.lifecycle_stage);
+    }
+
     if (['mechanical_request_handler', 'electrical_mechanical_handler'].includes(ctx.profile.role)) {
       const downstreamStages = ['assistant_director_operations', 'director_operations', 'agency_admin'];
       const visibleRequests = handoffView === 'sent'
         ? requests.filter((request) =>
-            request.workflow_owner_id === ctx.user.id && downstreamStages.includes(request.workflow_stage)
+            !request.lifecycle_stage &&
+            request.workflow_owner_id === ctx.user.id &&
+            downstreamStages.includes(request.workflow_stage)
           )
         : handoffView === 'received'
           ? requests.filter((request) =>
-              ['mechanical', 'electrical_mechanical'].includes(request.workflow_stage) &&
-              request.status === 'pending' &&
-              (!request.workflow_owner_id || request.workflow_owner_id === ctx.user.id)
+              request.lifecycle_stage
+                ? (request.active_handlers ?? []).some((handler: { id: string }) => handler.id === ctx.user.id)
+                : ['mechanical', 'electrical_mechanical'].includes(request.workflow_stage) &&
+                  request.status === 'pending' &&
+                  (!request.workflow_owner_id || request.workflow_owner_id === ctx.user.id)
             )
           : requests;
       return NextResponse.json({ requests: visibleRequests });

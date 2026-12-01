@@ -7,15 +7,11 @@ import { createClient } from "@/lib/supabase/client";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { AlertCircle, CheckCircle, Clock, XCircle, ArrowUp, ArrowDownLeft, Send, ChevronRight, Wrench, Bell } from "lucide-react";
+import { AlertCircle, ArrowUp, ArrowDownLeft, Send, ChevronRight, Bell, Search } from "lucide-react";
 import { StageProgressBar } from "@/components/requests/StageProgressBar";
-import { ManualMdaRequestDialog } from "@/components/requests/ManualMdaRequestDialog";
-import {
-  ResponsiveList,
-  ResponsiveListRow,
-  ResponsiveListDetailGrid,
-  ResponsiveListField,
-} from "@/components/layout/ResponsiveList";
+import { RequestWorkflowProgress } from "@/components/requests/RequestWorkflowProgress";
+import { AgencyAdminCreateRequestDialog } from "@/components/requests/AgencyAdminCreateRequestDialog";
+import { ResponsiveList, ResponsiveListRow } from "@/components/layout/ResponsiveList";
 import { ResponsiveListSkeleton } from "@/components/ui/skeletons";
 import {
   Dialog,
@@ -27,6 +23,8 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/components/auth-provider";
+import { Input } from "@/components/ui/input";
+import { confirmUnsavedChanges, useSessionDraft } from "@/hooks/useSessionDraft";
 
 interface Request {
   id: string;
@@ -46,7 +44,12 @@ interface Request {
   escalation_reason?: string;
   current_stage?: "assigned" | "monitoring" | "in_progress" | "completed" | null;
   workflow_stage?: "mechanical" | "electrical_mechanical" | "assistant_director_operations" | "director_operations" | "agency_admin" | "general_admin" | null;
+  lifecycle_stage?: string | null;
   source_mda?: string | null;
+  workflow_owner?: { id: string; email: string; username?: string | null } | null;
+  assigned_operator?: { id: string; email: string; username?: string | null } | null;
+  active_handlers?: { id: string; email: string; username?: string | null }[];
+  last_workflow_action?: string | null;
 }
 
 interface RequestHistoryProps {
@@ -54,14 +57,7 @@ interface RequestHistoryProps {
   queue?: "agency_admin";
 }
 
-const statusIcons: Record<string, React.ReactNode> = {
-  pending: <Clock className="h-4 w-4 text-yellow-600" />,
-  approved: <CheckCircle className="h-4 w-4 text-emerald-600" />,
-  rejected: <XCircle className="h-4 w-4 text-red-600" />,
-  escalated: <ArrowUp className="h-4 w-4 text-purple-600" />,
-  in_operation: <Wrench className="h-4 w-4 text-sky-600" />,
-  completed: <CheckCircle className="h-4 w-4 text-emerald-600" />,
-};
+type RequestFilter = "all" | "new" | "review" | "assignment" | "in_operation" | "completed" | "attention";
 
 const statusColors: Record<string, string> = {
   pending: "bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300",
@@ -77,10 +73,17 @@ const statusLabels: Record<string, string> = {
 };
 
 const priorityColors: Record<string, string> = {
-  low: "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300",
-  medium: "bg-slate-100 text-slate-800 dark:bg-slate-900/30 dark:text-slate-300",
+  low: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
+  medium: "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300",
   high: "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-300",
   urgent: "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300",
+};
+
+const priorityLabels: Record<string, string> = {
+  low: "Low",
+  medium: "Normal",
+  high: "High",
+  urgent: "Urgent",
 };
 
 const typeLabels: Record<string, string> = {
@@ -99,10 +102,13 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
   const isDirectorOperations = user?.roleId === "director_operations";
   const [requests, setRequests] = useState<Request[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<
-    "all" | "pending" | "approved" | "rejected" | "escalated" | "in_operation" | "completed"
-  >("all");
-  const [handoffView, setHandoffView] = useState<"received" | "sent">("received");
+  const draftScope = `${user?.id ?? "guest"}:${orgId ?? "current"}:${queue ?? "all"}`;
+  const [filter, setFilter] = useSessionDraft<RequestFilter>(`kadsamis:request-list:${draftScope}:filter`, "all");
+  const [search, setSearch] = useSessionDraft(`kadsamis:request-list:${draftScope}:search`, "");
+  const [handoffView, setHandoffView] = useSessionDraft<"received" | "sent">(
+    `kadsamis:request-list:${draftScope}:handoff`,
+    "received"
+  );
   const [handoffDirection, setHandoffDirection] = useState<"forward" | "return">("forward");
   const [escalateDialogOpen, setEscalateDialogOpen] = useState(false);
   const [selectedRequest, setSelectedRequest] = useState<Request | null>(null);
@@ -111,7 +117,13 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
   const [remindingRequestId, setRemindingRequestId] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+    let requestInFlight = false;
+    const controller = new AbortController();
+
     const loadRequests = async () => {
+      if (requestInFlight || document.visibilityState === "hidden") return;
+      requestInFlight = true;
       try {
         const supabase = createClient();
         if (!supabase) {
@@ -130,10 +142,10 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
         if (orgId) params.append("orgId", orgId);
         if (queue) params.append("queue", queue);
         if (isRequestHandler) params.append("view", handoffView);
-        if (filter !== "all") params.append("status", filter);
 
         const response = await fetch(`/api/admin/requests?${params.toString()}`, {
           credentials: "include",
+          signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${session.access_token}`,
@@ -146,22 +158,30 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
         }
 
         const data = await response.json();
-        setRequests(data.requests || []);
+        if (!cancelled) setRequests(data.requests || []);
       } catch (err: any) {
+        if (cancelled || controller.signal.aborted) return;
         console.error("Load requests error:", err);
         toast.error("Failed to load requests", {
           description: err.message,
         });
-        setRequests([]);
       } finally {
-        setLoading(false);
+        requestInFlight = false;
+        if (!cancelled) setLoading(false);
       }
     };
 
-    if (!authLoading && user) {
-      loadRequests();
-    }
-  }, [authLoading, user, orgId, queue, filter, handoffView, isRequestHandler]);
+    if (!authLoading && user) void loadRequests();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible" && !authLoading && user) void loadRequests();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [authLoading, user, orgId, queue, handoffView, isRequestHandler]);
 
   const handleEscalateClick = (request: Request) => {
     setSelectedRequest(request);
@@ -242,7 +262,6 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
       if (orgId) params.append("orgId", orgId);
       if (queue) params.append("queue", queue);
       if (isRequestHandler) params.append("view", handoffView);
-      if (filter !== "all") params.append("status", filter);
 
       const listResponse = await fetch(`/api/admin/requests?${params.toString()}`, {
         credentials: "include",
@@ -304,48 +323,114 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
   };
 
   const canForward = (request: Request) =>
-    (isRequestHandler && request.status === "pending" && (!request.workflow_stage || request.workflow_stage === "mechanical" || request.workflow_stage === "electrical_mechanical")) ||
-    (isAssistantDirector && request.status === "escalated" && request.workflow_stage === "assistant_director_operations") ||
-    (isDirectorOperations && request.status === "escalated" && request.workflow_stage === "director_operations");
+    (!request.lifecycle_stage && isRequestHandler && request.status === "pending" && (!request.workflow_stage || request.workflow_stage === "mechanical" || request.workflow_stage === "electrical_mechanical")) ||
+    (!request.lifecycle_stage && isAssistantDirector && request.status === "escalated" && request.workflow_stage === "assistant_director_operations") ||
+    (!request.lifecycle_stage && isDirectorOperations && request.status === "escalated" && request.workflow_stage === "director_operations");
 
   const canRemind = (request: Request) =>
-    (isRequestHandler && request.status === "escalated" && request.workflow_stage === "assistant_director_operations") ||
-    (isAssistantDirector && request.status === "escalated" && request.workflow_stage === "director_operations") ||
-    (isDirectorOperations && request.status === "escalated" && request.workflow_stage === "agency_admin");
+    (!request.lifecycle_stage && isRequestHandler && request.status === "escalated" && request.workflow_stage === "assistant_director_operations") ||
+    (!request.lifecycle_stage && isAssistantDirector && request.status === "escalated" && request.workflow_stage === "director_operations") ||
+    (!request.lifecycle_stage && isDirectorOperations && request.status === "escalated" && request.workflow_stage === "agency_admin");
 
   const canReturn = (request: Request) =>
-    (isAssistantDirector && request.status === "escalated" && request.workflow_stage === "assistant_director_operations") ||
-    (isDirectorOperations && request.status === "escalated" && request.workflow_stage === "director_operations");
+    (!request.lifecycle_stage && isAssistantDirector && request.status === "escalated" && request.workflow_stage === "assistant_director_operations") ||
+    (!request.lifecycle_stage && isDirectorOperations && request.status === "escalated" && request.workflow_stage === "director_operations");
 
   const visibleRequests = requests.filter((request) => {
     const stage = request.workflow_stage;
-    if (handoffView === "received") {
-      return isRequestHandler
+    const matchesHandoff = request.lifecycle_stage
+      ? (!isRequestHandler || (handoffView === "received" && request.active_handlers?.some((handler) => handler.id === user?.id)))
+      : handoffView === "received"
+      ? (isRequestHandler
         ? request.status === "pending" && (!stage || stage === "mechanical" || stage === "electrical_mechanical")
         : isAssistantDirector
           ? stage === "assistant_director_operations"
           : isDirectorOperations
             ? stage === "director_operations"
-            : true;
-    }
+            : true)
+      : (isRequestHandler
+        ? handoffView === "sent"
+          ? request.workflow_owner_id === user?.id &&
+            Boolean(stage && !["mechanical", "electrical_mechanical"].includes(stage))
+          : ["mechanical", "electrical_mechanical"].includes(stage ?? "") &&
+            request.status === "pending" &&
+            (!request.workflow_owner_id || request.workflow_owner_id === user?.id)
+        : isAssistantDirector
+          ? stage === "director_operations" || stage === "agency_admin"
+          : isDirectorOperations
+            ? stage === "agency_admin"
+            : true);
 
-    return isRequestHandler
-      ? handoffView === "sent"
-        ? request.workflow_owner_id === user?.id &&
-          Boolean(stage && !["mechanical", "electrical_mechanical"].includes(stage))
-        : ["mechanical", "electrical_mechanical"].includes(stage ?? "") &&
-          request.status === "pending" &&
-          (!request.workflow_owner_id || request.workflow_owner_id === user?.id)
-      : isAssistantDirector
-        ? stage === "director_operations" || stage === "agency_admin"
-        : isDirectorOperations
-          ? stage === "agency_admin"
-          : true;
+    const matchesFilter = filter === "all" ||
+      (filter === "new" && request.lifecycle_stage === "director_operations_review") ||
+      (filter === "review" && [
+        "assistant_director_assignment",
+        "assistant_director_feedback_review",
+        "director_feedback_review",
+        "agency_admin_final_review",
+        "director_operations_implementation_authorization",
+        "assistant_director_implementation_coordination",
+        "director_operations_completion_review",
+        "assistant_director_completion_review",
+        "agency_admin_completion_confirmation",
+      ].includes(request.lifecycle_stage ?? "")) ||
+      (filter === "assignment" && [
+        "assistant_director_assignment",
+        "assistant_director_implementation_coordination",
+      ].includes(request.lifecycle_stage ?? "")) ||
+      (filter === "in_operation" && [
+        "handler_investigation",
+        "director_operations_implementation_authorization",
+        "assistant_director_implementation_coordination",
+        "implementation",
+        "handler_completion_evidence",
+        "director_operations_completion_review",
+        "assistant_director_completion_review",
+      ].includes(request.lifecycle_stage ?? "")) ||
+      (filter === "completed" && request.lifecycle_stage === "completed") ||
+      (filter === "attention" && ["return_for_clarification", "return_to_implementation"].includes(request.last_workflow_action ?? "")) ||
+      (filter === "new" && request.status === "pending" && (!stage || stage === "mechanical" || stage === "electrical_mechanical")) ||
+      (filter === "review" && request.status === "escalated") ||
+      (filter === "assignment" && request.status === "approved" && request.type === "maintenance_approval" && !request.assigned_operator) ||
+      (filter === "in_operation" && request.status === "in_operation") ||
+      (filter === "completed" && request.status === "completed") ||
+      (filter === "attention" && request.status === "rejected");
+    const query = search.trim().toLocaleLowerCase();
+    const matchesSearch = !query || [
+      request.id,
+      request.title,
+      request.organizations?.name,
+      request.workflow_owner?.username,
+      request.workflow_owner?.email,
+      request.assigned_operator?.username,
+      request.assigned_operator?.email,
+    ].some((value) => value?.toLocaleLowerCase().includes(query));
+
+    return matchesHandoff && matchesFilter && matchesSearch;
   });
 
   const getRequestStageLabel = (request: Request) => {
+    const lifecycleLabels: Record<string, string> = {
+      director_operations_review: "Director of Operations review",
+      assistant_director_assignment: "Awaiting handler assignment",
+      handler_investigation: "Inspection in progress",
+      assistant_director_feedback_review: "Inspected - Assistant Director findings review",
+      director_feedback_review: "Director of Operations findings review",
+      agency_admin_final_review: "Awaiting Agency Administrator approval",
+      director_operations_implementation_authorization: "Approved - Director Operations authorization",
+      assistant_director_implementation_coordination: "Awaiting implementation assignment",
+      implementation: "Approved work in progress",
+      handler_completion_evidence: "Completion evidence",
+      director_operations_completion_review: "Director Operations completion review",
+      assistant_director_completion_review: "Work verified - Assistant Director review",
+      agency_admin_completion_confirmation: "Awaiting completion confirmation",
+      completed: "Completed",
+    };
+    if (request.lifecycle_stage) return lifecycleLabels[request.lifecycle_stage] ?? request.lifecycle_stage;
     if (request.workflow_stage === "agency_admin" && request.status === "approved") return "Approved by Director General";
     if (request.workflow_stage === "agency_admin" && request.status === "rejected") return "Rejected by Director General";
+    if (request.status === "approved" && request.type === "maintenance_approval" && !request.assigned_operator) return "Awaiting Assignment";
+    if (request.status === "approved" && request.assigned_operator) return "Assigned";
     if (request.workflow_stage === "mechanical" || request.workflow_stage === "electrical_mechanical") return "Requests Operator Review";
     if (request.workflow_stage === "assistant_director_operations") return "Assistant Director Operations Review";
     if (request.workflow_stage === "director_operations") return "Director Operations Review";
@@ -353,6 +438,43 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
     if (request.workflow_stage === "general_admin") return "Awaiting General Admin";
     return statusLabels[request.status] ?? request.status.charAt(0).toUpperCase() + request.status.slice(1);
   };
+
+  const filterOptions: { key: RequestFilter; label: string }[] = [
+    { key: "all", label: "All Requests" },
+    { key: "new", label: "Newly Received" },
+    { key: "review", label: "Pending Review" },
+    { key: "assignment", label: "Awaiting Assignment" },
+    { key: "in_operation", label: "In Operation" },
+    { key: "completed", label: "Completed" },
+    { key: "attention", label: "Rejected / Returned" },
+  ];
+
+  const getResponsibleLabel = (request: Request) => {
+    if (request.lifecycle_stage === "handler_investigation" || request.lifecycle_stage === "implementation" || request.lifecycle_stage === "handler_completion_evidence") {
+      return request.active_handlers?.map((handler) => handler.username || handler.email).join(", ") || "Assigned request handler";
+    }
+    if (request.lifecycle_stage === "director_operations_review" || request.lifecycle_stage === "director_feedback_review") return "Director of Operations";
+    if (request.lifecycle_stage?.startsWith("assistant_director_")) return "Assistant Director of Operations";
+    if (request.lifecycle_stage?.startsWith("agency_admin_")) return "Agency Administrator";
+    if (request.lifecycle_stage === "assistant_director_assignment") return "Assistant Director of Operations";
+    if (request.lifecycle_stage === "completed") return "Completed";
+    if (request.status === "approved" || request.status === "in_operation") {
+      return request.assigned_operator?.username || request.assigned_operator?.email || "Awaiting assignment";
+    }
+    if (request.workflow_stage === "assistant_director_operations") return "Assistant Director Operations";
+    if (request.workflow_stage === "director_operations") return "Director Operations";
+    if (request.workflow_stage === "agency_admin") return "Agency Admin";
+    if (request.workflow_stage === "general_admin") return "General Admin";
+    return request.workflow_owner?.username || request.workflow_owner?.email || "Requests Operator team";
+  };
+
+  const summaryCards = [
+    { label: "Total requests", count: requests.length, color: "text-slate-900 dark:text-slate-50" },
+    { label: "New", count: requests.filter((request) => request.status === "pending").length, color: "text-amber-700 dark:text-amber-400" },
+    { label: "Pending review", count: requests.filter((request) => request.status === "escalated").length, color: "text-violet-700 dark:text-violet-400" },
+    { label: "In operation", count: requests.filter((request) => request.status === "in_operation").length, color: "text-sky-700 dark:text-sky-400" },
+    { label: "Completed", count: requests.filter((request) => request.status === "completed").length, color: "text-emerald-700 dark:text-emerald-400" },
+  ];
 
   return (
     <div className="space-y-6">
@@ -372,26 +494,49 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
           ))}
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
-        {(["all", "pending", "approved", "rejected", "escalated", "in_operation", "completed"] as const).map((f) => (
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {summaryCards.map((item) => (
+          <Card key={item.label} className="p-3 sm:p-4">
+            <p className="text-xs text-muted-foreground">{item.label}</p>
+            <p className={`mt-1 text-xl font-semibold ${item.color}`}>{item.count}</p>
+          </Card>
+        ))}
+      </div>
+      <div className="grid gap-3 sm:grid-cols-[minmax(16rem,1fr)_auto] sm:items-center">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            aria-label="Search requests"
+            placeholder="Search ID, title, agency or officer"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            className="pl-9"
+          />
+        </div>
+        <p className="text-sm text-muted-foreground">
+          {visibleRequests.length} {visibleRequests.length === 1 ? "request" : "requests"}
+        </p>
+      </div>
+      <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
+        {filterOptions.map(({ key, label }) => (
           <Button
-            key={f}
-            variant={filter === f ? "default" : "outline"}
+            key={key}
+            variant={filter === key ? "default" : "outline"}
             size="sm"
-            onClick={() => setFilter(f)}
+            onClick={() => setFilter(key)}
             disabled={loading}
-            className={filter === f ? "bg-emerald-600 hover:bg-emerald-700" : ""}
+            className={filter === key ? "shrink-0 bg-emerald-600 hover:bg-emerald-700" : "shrink-0"}
           >
-            {f === "all" ? "All Requests" : statusLabels[f] ?? f.charAt(0).toUpperCase() + f.slice(1)}
+            {label}
           </Button>
         ))}
       </div>
-      {isRequestHandler && (
+      {user?.roleId === "agency_admin" && (
         <div className="flex justify-end">
-          <ManualMdaRequestDialog
+          <AgencyAdminCreateRequestDialog
             onCreated={(request) => {
               setFilter("all");
-              setHandoffView("sent");
+              setHandoffView("received");
               setRequests((current) => [request, ...current]);
             }}
           />
@@ -404,8 +549,8 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
           <AlertCircle className="mx-auto h-12 w-12 text-slate-400 mb-4" />
           <p className="text-slate-600 dark:text-slate-400">
             {isRequestHandler || isAssistantDirector || isDirectorOperations
-              ? `No ${handoffView} requests${filter === "all" ? "" : ` with ${filter} status`}`
-              : filter === "all" ? "No requests yet" : `No ${filter} requests`}
+              ? `No ${handoffView} requests match these filters`
+              : filter === "all" ? "No requests yet" : "No requests match these filters"}
           </p>
         </Card>
       ) : (
@@ -413,64 +558,53 @@ export function RequestHistory({ orgId, queue }: RequestHistoryProps) {
           {visibleRequests.map((request) => (
             <ResponsiveListRow
               key={request.id}
-              onClick={() => router.push(`/requests/${request.id}`)}
+              onClick={() => {
+                if (confirmUnsavedChanges()) router.push(`/requests/${request.id}`);
+              }}
+              className="p-3 sm:p-4"
             >
-              <div className="flex items-start justify-between gap-4">
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-3">
-                    <h4 className="min-w-0 flex-1 truncate font-semibold text-slate-900 dark:text-slate-50">
-                      {request.title}
-                    </h4>
-                    {statusIcons[request.status]}
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="font-mono text-xs font-medium text-muted-foreground">
+                      #{request.id.slice(0, 8).toUpperCase()}
+                    </span>
+                    <Badge className={priorityColors[request.priority] || priorityColors.medium}>
+                      {priorityLabels[request.priority] || request.priority}
+                    </Badge>
+                    <Badge className={statusColors[request.status] || "bg-slate-100 text-slate-700"}>
+                      {getRequestStageLabel(request)}
+                    </Badge>
                   </div>
-                  <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-                    {request.description}
-                  </p>
+                  <h4 className="mt-1 truncate font-semibold text-slate-900 dark:text-slate-50">
+                    {request.title}
+                  </h4>
                 </div>
                 <ChevronRight className="h-5 w-5 text-slate-400 flex-shrink-0 mt-1" />
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                <Badge className={typeLabels[request.type] ? "bg-slate-100 text-slate-800 dark:bg-slate-900/30" : ""}>
-                  {typeLabels[request.type] || request.type}
-                </Badge>
-                <Badge className={priorityColors[request.priority]}>
-                  {request.priority.charAt(0).toUpperCase() + request.priority.slice(1)} Priority
-                </Badge>
-                <Badge className={statusColors[request.status]}>
-                  {getRequestStageLabel(request)}
-                </Badge>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                <span>{request.source_mda || request.organizations?.name || "Organization unavailable"}</span>
+                <span>{typeLabels[request.type] || request.type}</span>
+                <span>Received {new Date(request.created_at).toLocaleDateString()}</span>
+                <span>Responsible: {getResponsibleLabel(request)}</span>
+                <span>Updated {new Date(request.updated_at).toLocaleDateString()}</span>
               </div>
 
+              <RequestWorkflowProgress
+                status={request.status}
+                workflowStage={request.workflow_stage}
+                lifecycleStage={request.lifecycle_stage}
+                returned={request.last_workflow_action === "return_for_clarification" || request.last_workflow_action === "return_to_implementation"}
+                compact
+              />
+
               {request.current_stage && (
-                <StageProgressBar currentStage={request.current_stage} />
+                <StageProgressBar currentStage={request.current_stage} size="compact" />
               )}
 
-              <ResponsiveListDetailGrid cols={request.source_mda ? 4 : 3}>
-                <ResponsiveListField
-                  label="Organization"
-                  value={request.organizations?.name || "Organization unavailable"}
-                />
-                {request.source_mda && (
-                  <ResponsiveListField label="Originating MDA" value={request.source_mda} />
-                )}
-                <ResponsiveListField
-                  label="Submitted"
-                  value={new Date(request.created_at).toLocaleDateString()}
-                />
-                <ResponsiveListField
-                  label="Status Updated"
-                  value={new Date(request.updated_at).toLocaleDateString()}
-                />
-              </ResponsiveListDetailGrid>
-
-              {request.notes && (
-                <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-900/30">
-                  <p className="text-sm font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Admin Notes
-                  </p>
-                  <p className="text-sm text-slate-900 dark:text-slate-50">{request.notes}</p>
-                </div>
+              {request.source_mda && (
+                <p className="text-xs text-muted-foreground">Originating MDA: {request.source_mda}</p>
               )}
 
               {canForward(request) && (
