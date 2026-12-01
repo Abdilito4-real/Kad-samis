@@ -1,9 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
-import { asRequestWorkflowClient } from "@/lib/requests/workflowClient";
 import { useAuth } from "@/components/auth-provider";
 import { useSessionDraft, useSessionFiles, useUnsavedChanges } from "@/hooks/useSessionDraft";
 import { Button } from "@/components/ui/button";
@@ -86,10 +85,17 @@ export function AgencyAdminCreateRequestDialog({
   const draftKey = `kadsamis:agency-request:${user?.id ?? "guest"}:${organizationId ?? "none"}`;
   const [draft, setDraft, clearDraft, draftReady] = useSessionDraft(draftKey, INITIAL_DRAFT);
   const [attachments, setAttachments, clearAttachments, filesReady] = useSessionFiles(draftKey);
-  const [loadingAgency, setLoadingAgency] = useState(false);
   const [saving, setSaving] = useState(false);
-  const agencyLookupRef = useRef<string | null>(null);
-  const { open, requestingAgency, requestingAgencyEdited, title, description, category, priority } = draft;
+  const {
+    open,
+    requestingAgency: savedRequestingAgency,
+    requestingAgencyEdited,
+    title,
+    description,
+    category,
+    priority,
+  } = draft;
+  const requestingAgency = requestingAgencyEdited ? savedRequestingAgency : "";
 
   const updateDraft = <K extends keyof CreateRequestDraft>(key: K, value: CreateRequestDraft[K]) => {
     setDraft((current) => ({ ...current, [key]: value }));
@@ -97,44 +103,6 @@ export function AgencyAdminCreateRequestDialog({
   const isDirty = requestingAgencyEdited || Boolean(title.trim() || description.trim()) ||
     category !== "maintenance_approval" || priority !== "medium" || attachments.length > 0;
   useUnsavedChanges(isDirty);
-
-  useEffect(() => {
-    if (!open || !organizationId || !draftReady || requestingAgency || agencyLookupRef.current === organizationId) return;
-    let active = true;
-    agencyLookupRef.current = organizationId;
-
-    const loadAgencyName = async () => {
-      setLoadingAgency(true);
-      try {
-        const supabase = createClient();
-        if (!supabase) throw new Error("Supabase client not initialized");
-        const { data, error } = await asRequestWorkflowClient(supabase)
-          .from("organizations")
-          .select("name")
-          .eq("id", organizationId)
-          .single();
-        if (error) throw error;
-        if (active) {
-          setDraft((current) => current.requestingAgency
-            ? current
-            : { ...current, requestingAgency: data.name });
-        }
-      } catch (error) {
-        agencyLookupRef.current = null;
-        console.error("Unable to load requesting agency", error);
-        if (active) toast.error("Unable to load your agency", {
-          description: error instanceof Error ? error.message : "Try again later.",
-        });
-      } finally {
-        if (active) setLoadingAgency(false);
-      }
-    };
-
-    void loadAgencyName();
-    return () => {
-      active = false;
-    };
-  }, [open, organizationId, draftReady, requestingAgency, setDraft]);
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -213,6 +181,7 @@ export function AgencyAdminCreateRequestDialog({
             <Input
               id="requesting-agency"
               value={requestingAgency}
+              placeholder="Enter the requesting organization's name"
               onChange={(event) => setDraft((current) => ({
                 ...current,
                 requestingAgency: event.target.value,
@@ -220,8 +189,11 @@ export function AgencyAdminCreateRequestDialog({
               }))}
               maxLength={200}
               required
-              disabled={loadingAgency || saving || !draftReady}
+              disabled={saving || !draftReady}
             />
+            <p className="text-xs text-muted-foreground">
+              Enter the organization that sent the letter; it does not have to match your organization.
+            </p>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
